@@ -2,5 +2,6 @@ venv/
 __pycache__/
 *.pyc
 .env
+google_apps_script_private.js
 support_shifts_data.json
 .DS_Store
