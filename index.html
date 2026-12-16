@@ -265,13 +265,14 @@
                 </div>
             </div>
 
-            <!-- Voice & Natural Query Bar -->
+            <!-- Voice & Natural Query Bar (Universal Cross-Browser AI Audio) -->
             <div class="voice-bar">
                 <div class="voice-row">
-                    <button type="button" id="btnMic" class="btn-mic" onclick="toggleVoiceListen()">🎤 พูดถามกะ</button>
-                    <input type="text" id="voiceInput" class="voice-input" placeholder='พูดหรือพิมพ์ถาม เช่น "วันที่ 15 เดือนมีนากะอะไร", "อีก 5 วันทีมเอเข้ากะไหน", "หาคนทำโอที 15 มกรา 70"' onkeydown="if(event.key==='Enter') runQuery()">
+                    <button type="button" id="btnMic" class="btn-mic" onclick="toggleVoiceListen()">🎤 พูดถาม AI</button>
+                    <input type="text" id="voiceInput" class="voice-input" placeholder='กดไมค์พูดหรือพิมพ์ถาม เช่น "วันที่ 15 เดือนมีนากะอะไร", "อีก 5 วันทีมเอเข้ากะไหน"' onkeydown="if(event.key==='Enter') runQuery()">
                     <button type="button" class="btn-voice-send" onclick="runQuery()">ถาม</button>
                     <button type="button" id="btnTtsToggle" class="btn-tts-toggle" onclick="toggleTts()">🔊 เสียงตอบ: เปิด</button>
+                    <button type="button" id="btnAiKey" class="btn-tts-toggle" onclick="configureAiKey()" title="ตั้งค่า Gemini API Key (เก็บในเครื่องนี้เท่านั้น)">🔑 ตั้งค่า AI</button>
                 </div>
                 <div class="voice-reply" id="voiceReplyBox"></div>
             </div>
@@ -1205,20 +1206,56 @@ function runQuery(overrideText) {
     }
 }
 
-// Browser SpeechRecognition (iOS Safari / Desktop / Android safe)
-const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
-const ua = navigator.userAgent || "";
-const isIOS = /iPhone|iPad|iPod/i.test(ua) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
-const isIOSThirdParty = isIOS && /CriOS|FxiOS|EdgiOS|Line\//i.test(ua);
+// =========================================================
+// Universal Cross-Browser AI Voice (MediaRecorder -> Gemini AI)
+// Works on Chrome iPhone, Safari iPhone, Android, Mac, Windows, Firefox, Edge!
+// =========================================================
+const GEMINI_KEY_STORAGE = "patika_gemini_api_key";
+const GEMINI_MODEL = "gemini-3.5-flash-lite";
 
-let rec = null, isListening = false, silenceTimer = null, submitted = false;
+let mediaRecorder = null;
+let mediaStream = null;
+let audioChunks = [];
+let isRecording = false;
+let recordSeconds = 0;
+let recordTimer = null;
 
-function resetMicButton() {
-    isListening = false;
-    if (silenceTimer) { clearTimeout(silenceTimer); silenceTimer = null; }
-    const btn = document.getElementById("btnMic");
-    btn.classList.remove("listening");
-    btn.textContent = "🎤 พูดถามกะ";
+function getGeminiKey() {
+    return (localStorage.getItem(GEMINI_KEY_STORAGE) || "").trim();
+}
+
+function syncAiKeyUI() {
+    const btn = document.getElementById("btnAiKey");
+    if (!btn) return;
+    if (getGeminiKey()) {
+        btn.textContent = "🔑 AI: พร้อม";
+        btn.style.color = "#047857";
+        btn.style.borderColor = "#A7F3D0";
+        btn.style.background = "#ECFDF5";
+    } else {
+        btn.textContent = "🔑 ตั้งค่า AI";
+        btn.style.color = "#334155";
+        btn.style.borderColor = "#CBD5E1";
+        btn.style.background = "#FFFFFF";
+    }
+}
+
+function configureAiKey() {
+    const cur = getGeminiKey();
+    const msg = cur
+        ? "วาง Gemini API Key ใหม่ (หรือปล่อยว่างแล้วกด OK เพื่อลบ Key ออกจากเครื่องนี้):"
+        : "วาง Gemini API Key เพื่อเปิดใช้ระบบรับเสียง AI บนทุกเบราว์เซอร์ (เก็บไว้เฉพาะในเครื่องนี้เท่านั้น ไม่ถูกส่งขึ้น GitHub):";
+    const val = prompt(msg, cur);
+    if (val === null) return;
+    const trimmed = val.trim();
+    if (trimmed) {
+        localStorage.setItem(GEMINI_KEY_STORAGE, trimmed);
+        showToast("บันทึก Gemini API Key แล้ว ✅");
+    } else {
+        localStorage.removeItem(GEMINI_KEY_STORAGE);
+        showToast("ลบ Gemini API Key ออกจากเครื่องนี้แล้ว");
+    }
+    syncAiKeyUI();
 }
 
 function showVoiceNotice(msg) {
@@ -1227,104 +1264,240 @@ function showVoiceNotice(msg) {
     box.classList.add("show");
 }
 
-function stopVoiceAndSubmit() {
-    if (silenceTimer) { clearTimeout(silenceTimer); silenceTimer = null; }
-    if (rec && isListening) {
-        try { rec.stop(); } catch (e) {}
+function pickAudioMimeType() {
+    const candidates = [
+        "audio/mp4",
+        "audio/webm;codecs=opus",
+        "audio/webm",
+        "audio/ogg;codecs=opus"
+    ];
+    if (typeof MediaRecorder !== "undefined" && MediaRecorder.isTypeSupported) {
+        for (const mime of candidates) {
+            if (MediaRecorder.isTypeSupported(mime)) return mime;
+        }
     }
-    const txt = document.getElementById("voiceInput").value.trim();
-    if (txt && !submitted) {
-        submitted = true;
-        runQuery(txt);
+    return "";
+}
+
+function blobToBase64(blob) {
+    return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onloadend = () => {
+            const res = String(reader.result || "");
+            const idx = res.indexOf(",");
+            resolve(idx >= 0 ? res.slice(idx + 1) : res);
+        };
+        reader.onerror = reject;
+        reader.readAsDataURL(blob);
+    });
+}
+
+function buildGeminiPrompt() {
+    const t = getTodayYMD();
+    return `คุณคือผู้ช่วยวิเคราะห์คำสั่งเสียงภาษาไทยสำหรับระบบปฏิทินกะงาน (Shift Calendar)
+วันนี้คือ: ${t.iso} (${formatThaiDate(t.y, t.m, t.d)}, พ.ศ. ${t.y + 543})
+ระบบมี 4 ทีม: A, B, C, D (เอ=A, บี=B, ซี=C, ดี=D)
+ถอดเสียงภาษาไทยและตอบกลับเป็น JSON เท่านั้น:
+{
+  "transcript": "ข้อความภาษาไทยที่ผู้ใช้พูด",
+  "intent": "CHECK_SHIFT" | "FIND_OT" | "CHECK_MONTH" | "CHECK_TEAM" | "OTHER",
+  "year": <ปี ค.ศ. 4 หลัก เช่น 2027 หรือ null>,
+  "month": <เดือน 1-12 หรือ null>,
+  "day": <วันที่ 1-31 หรือ null>,
+  "team": "A" | "B" | "C" | "D" | null
+}
+กฎ: ถ้าพูด พ.ศ. เช่น 70 หรือ 2570 ให้ลบ 543 เป็น ค.ศ., คำนวณวันสัมพัทธ์ได้ (พรุ่งนี้/มะรืน/อีก N วัน), ตอบเป็น JSON เท่านั้น`;
+}
+
+function applyStructuredResult(parsed) {
+    const t = getTodayYMD();
+    const transcript = (parsed.transcript || "").trim();
+    if (transcript) document.getElementById("voiceInput").value = transcript;
+
+    const intent = parsed.intent || "CHECK_SHIFT";
+    const team = (typeof parsed.team === "string" && ["A", "B", "C", "D"].includes(parsed.team.toUpperCase()))
+        ? parsed.team.toUpperCase()
+        : null;
+
+    const y = Number(parsed.year) || t.y;
+    const m = (Number(parsed.month) >= 1 && Number(parsed.month) <= 12) ? Number(parsed.month) : t.m;
+    const d = (Number(parsed.day) >= 1 && Number(parsed.day) <= 31) ? Number(parsed.day) : t.d;
+
+    if (intent === "CHECK_MONTH") {
+        state.mainTab = "all";
+        state.year = y;
+        state.month = m;
+        if (team !== null) state.team = team;
+        state.viewMode = "calendar";
+        renderAll();
+        const title = `เดือน${THAI_MONTHS[m]} ${y + 543}`;
+        const msg = `🗓️ เปิดตารางกะรวม ${title}${team ? ` (ทีม ${team})` : ""} ให้แล้วครับ`;
+        showVoiceNotice("🤖 " + msg);
+        if (state.ttsEnabled) setTimeout(() => speakThai(msg), 150);
+        return;
+    }
+
+    if (intent === "OTHER") {
+        const msg = `ได้ยินว่า "${transcript}" — ลองพูดเช่น "วันที่ 15 เดือนมีนากะอะไร" หรือ "พรุ่งนี้กะอะไร" ครับ`;
+        showVoiceNotice("💡 " + msg);
+        if (state.ttsEnabled) setTimeout(() => speakThai(msg), 150);
+        return;
+    }
+
+    const shift = getShiftForDate(y, m, d);
+    const offList = shift.offTeams.map(x => `ทีม ${x}`).join(" และ ");
+    let spoken = "", display = "";
+
+    if (intent === "FIND_OT") {
+        spoken = `${shift.thaiDate} ทีมที่หยุดและว่างทำโอทีคือ ${offList} ครับ`;
+        display = `📢 หาคนทำ OT ${shift.thaiDate} — 🎯 ว่างทำ OT: ${offList}`;
+    } else if (team) {
+        const st = shift.status[team];
+        spoken = `${shift.thaiDate} ทีม ${team} เข้าเวร ${st} ครับ`;
+        display = `${shift.thaiDate} — ทีม ${team}: ${st} (เช้า: ${shift.dayShift} | ดึก: ${shift.nightShift})`;
+    } else {
+        spoken = `${shift.thaiDate} กะเช้าคือ ${shift.dayShift} กะดึกคือ ${shift.nightShift} และทีมที่หยุดคือ ${offList} ครับ`;
+        display = `${shift.thaiDate} — ☀️ เช้า: ${shift.dayShift} | 🌙 ดึก: ${shift.nightShift} | 🏖️ หยุด: ${offList}`;
+    }
+
+    // 1. Update calendar/card FIRST
+    state.mainTab = "all";
+    state.year = y;
+    state.month = m;
+    state.selectedDay = d;
+    if (team !== null) state.team = team;
+    state.viewMode = "cards";
+    renderAll();
+
+    // 2. Show reply & speak AFTER updating calendar
+    showVoiceNotice("🤖 " + display);
+    if (state.ttsEnabled) {
+        setTimeout(() => speakThai(spoken), 150);
     }
 }
 
-function toggleVoiceListen() {
-    const input = document.getElementById("voiceInput");
-
-    // On iOS third-party browsers (Chrome/LINE on iPhone), Apple WKWebView breaks webkitSpeechRecognition
-    // and causes the mic permission popup to bounce repeatedly.
-    if (isIOSThirdParty) {
-        showVoiceNotice("💡 บน iPhone (Chrome) ระบบ iOS จำกัดปุ่มไมค์ในหน้าเว็บ — แนะนำเปิดผ่าน Safari หรือแตะปุ่ม 🎤 บนคีย์บอร์ด iPhone ด้านล่างเพื่อพูดแล้วกด \"ถาม\" ครับ");
-        input.focus();
-        return;
-    }
-
-    if (!SpeechRec) {
-        showVoiceNotice("💡 เบราว์เซอร์นี้ไม่รองรับไมค์ในหน้าเว็บ กรุณาใช้ปุ่ม 🎤 บนคีย์บอร์ดหรือพิมพ์คำถามแล้วกด \"ถาม\" ครับ");
-        input.focus();
-        return;
-    }
-
-    if (isListening) {
-        stopVoiceAndSubmit();
-        return;
-    }
-
-    // Abort any stale recognizer instance first
-    if (rec) {
-        try { rec.abort(); } catch (e) {}
-        rec = null;
-    }
-
-    submitted = false;
-    input.value = "";
-    rec = new SpeechRec();
-    rec.lang = "th-TH";
-    rec.interimResults = true;
-    rec.maxAlternatives = 1;
-    // IMPORTANT: iOS Safari WebKit breaks when continuous = true
-    rec.continuous = !isIOS;
-
+async function sendAudioToGemini(blob, mimeType) {
+    const apiKey = getGeminiKey();
     const btn = document.getElementById("btnMic");
-    rec.onstart = () => {
-        isListening = true;
-        btn.classList.add("listening");
-        btn.textContent = isIOS ? "🔴 กำลังฟัง... พูดได้เลย" : "⏹️ กำลังฟัง... (กดเพื่อถามเลย)";
-        if (window.speechSynthesis) window.speechSynthesis.cancel();
-    };
-
-    rec.onresult = (ev) => {
-        let txt = "";
-        for (let i = 0; i < ev.results.length; i++) {
-            txt += ev.results[i][0].transcript;
-        }
-        const clean = txt.trim();
-        if (clean) {
-            input.value = clean;
-            if (!isIOS) {
-                if (silenceTimer) clearTimeout(silenceTimer);
-                silenceTimer = setTimeout(stopVoiceAndSubmit, 1300);
-            }
-        }
-    };
-
-    rec.onerror = (ev) => {
-        const err = ev.error || "unknown";
-        resetMicButton();
-        if (err === "not-allowed" || err === "service-not-allowed") {
-            showVoiceNotice("⚠️ ไม่ได้รับสิทธิ์ไมโครโฟน — หากใช้ iPhone กรุณาเปิดผ่าน Safari หรือกดที่ช่องข้อความแล้วใช้ปุ่ม 🎤 บนคีย์บอร์ด iPhone แทนครับ");
-        } else if (err === "no-speech") {
-            showVoiceNotice("🔇 ไม่ได้ยินเสียงพูด กรุณากดปุ่มไมค์แล้วลองพูดใหม่อีกครั้งครับ");
-        } else if (err !== "aborted") {
-            showVoiceNotice("⚠️ ระบบรับเสียงขัดข้อง (" + err + ") กรุณาลองใหม่หรือใช้ไมค์บนคีย์บอร์ดครับ");
-        }
-    };
-
-    rec.onend = () => {
-        resetMicButton();
-        const txt = input.value.trim();
-        if (txt && !submitted) {
-            submitted = true;
-            runQuery(txt);
-        }
-    };
+    btn.disabled = true;
+    btn.textContent = "⏳ AI กำลังวิเคราะห์...";
+    showVoiceNotice("⏳ Gemini AI กำลังฟังและค้นหากะ...");
 
     try {
-        rec.start();
+        const base64Data = await blobToBase64(blob);
+        const cleanMime = (mimeType || "audio/mp4").split(";")[0].trim();
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(apiKey)}`;
+
+        const res = await fetch(url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                contents: [{
+                    parts: [
+                        { inline_data: { mime_type: cleanMime, data: base64Data } },
+                        { text: buildGeminiPrompt() }
+                    ]
+                }],
+                generationConfig: {
+                    responseMimeType: "application/json",
+                    temperature: 0
+                }
+            })
+        });
+
+        const json = await res.json();
+        if (!res.ok) {
+            const errMsg = json.error?.message || `HTTP ${res.status}`;
+            showVoiceNotice("❌ Gemini AI แจ้งข้อผิดพลาด: " + errMsg);
+            return;
+        }
+
+        const rawText = (json.candidates?.[0]?.content?.parts || [])
+            .map(p => p.text || "").join("").trim()
+            .replace(/^```json\s*/i, "").replace(/^```\s*/i, "").replace(/```$/i, "").trim();
+
+        const parsed = JSON.parse(rawText);
+        applyStructuredResult(parsed);
     } catch (e) {
-        resetMicButton();
-        showVoiceNotice("⚠️ ไม่สามารถเริ่มรับเสียงได้ กรุณาลองใหม่อีกครั้งครับ");
+        console.error(e);
+        showVoiceNotice("❌ ไม่สามารถเชื่อมต่อ Gemini AI ได้ กรุณาตรวจสอบ API Key หรืออินเทอร์เน็ตครับ");
+    } finally {
+        btn.disabled = false;
+        btn.textContent = "🎤 พูดถาม AI";
+    }
+}
+
+function stopRecording() {
+    if (recordTimer) { clearInterval(recordTimer); recordTimer = null; }
+    if (mediaRecorder && isRecording) {
+        isRecording = false;
+        const btn = document.getElementById("btnMic");
+        btn.classList.remove("listening");
+        try { mediaRecorder.stop(); } catch (e) {}
+    }
+}
+
+async function toggleVoiceListen() {
+    if (isRecording) {
+        stopRecording();
+        return;
+    }
+
+    // Ensure Gemini API Key is set in this device's localStorage
+    if (!getGeminiKey()) {
+        configureAiKey();
+        if (!getGeminiKey()) return;
+    }
+
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === "undefined") {
+        showVoiceNotice("⚠️ เบราว์เซอร์นี้ไม่รองรับการอัดเสียง กรุณาพิมพ์คำถามในช่องข้างๆ ครับ");
+        document.getElementById("voiceInput").focus();
+        return;
+    }
+
+    const btn = document.getElementById("btnMic");
+    try {
+        if (window.speechSynthesis) window.speechSynthesis.cancel();
+        mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const mimeType = pickAudioMimeType();
+        mediaRecorder = mimeType ? new MediaRecorder(mediaStream, { mimeType }) : new MediaRecorder(mediaStream);
+        audioChunks = [];
+
+        mediaRecorder.ondataavailable = (e) => {
+            if (e.data && e.data.size > 0) audioChunks.push(e.data);
+        };
+
+        mediaRecorder.onstop = () => {
+            if (mediaStream) {
+                mediaStream.getTracks().forEach(t => t.stop());
+                mediaStream = null;
+            }
+            const actualMime = mediaRecorder.mimeType || mimeType || "audio/mp4";
+            const audioBlob = new Blob(audioChunks, { type: actualMime });
+            if (audioBlob.size > 400) {
+                sendAudioToGemini(audioBlob, actualMime);
+            } else {
+                btn.textContent = "🎤 พูดถาม AI";
+                showVoiceNotice("🔇 อัดเสียงสั้นเกินไป กรุณากดไมค์พูดแล้วกดปุ่มเดิมเพื่อส่งครับ");
+            }
+        };
+
+        mediaRecorder.start();
+        isRecording = true;
+        recordSeconds = 0;
+        btn.classList.add("listening");
+        btn.textContent = "⏹️ กำลังอัด 0s... (กดเพื่อส่ง)";
+
+        recordTimer = setInterval(() => {
+            recordSeconds += 1;
+            btn.textContent = `⏹️ กำลังอัด ${recordSeconds}s... (กดเพื่อส่ง)`;
+            if (recordSeconds >= 15) stopRecording();
+        }, 1000);
+    } catch (err) {
+        console.error(err);
+        btn.classList.remove("listening");
+        btn.textContent = "🎤 พูดถาม AI";
+        showVoiceNotice("⚠️ ไม่สามารถเข้าถึงไมโครโฟนได้ กรุณากดอนุญาตไมโครโฟนในเบราว์เซอร์ครับ");
     }
 }
 
@@ -1427,6 +1600,7 @@ async function exportTo3x2Png(areaId, filename, btnId, isSupport) {
 // =========================================================
 populateMonthYearSelects();
 syncTtsUI();
+syncAiKeyUI();
 renderAll();
 </script>
 </body>
