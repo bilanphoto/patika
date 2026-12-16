@@ -1205,57 +1205,127 @@ function runQuery(overrideText) {
     }
 }
 
-// Browser SpeechRecognition with smart 1.3s silence timer + click-to-submit
+// Browser SpeechRecognition (iOS Safari / Desktop / Android safe)
 const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+const ua = navigator.userAgent || "";
+const isIOS = /iPhone|iPad|iPod/i.test(ua) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+const isIOSThirdParty = isIOS && /CriOS|FxiOS|EdgiOS|Line\//i.test(ua);
+
 let rec = null, isListening = false, silenceTimer = null, submitted = false;
+
+function resetMicButton() {
+    isListening = false;
+    if (silenceTimer) { clearTimeout(silenceTimer); silenceTimer = null; }
+    const btn = document.getElementById("btnMic");
+    btn.classList.remove("listening");
+    btn.textContent = "🎤 พูดถามกะ";
+}
+
+function showVoiceNotice(msg) {
+    const box = document.getElementById("voiceReplyBox");
+    box.textContent = msg;
+    box.classList.add("show");
+}
 
 function stopVoiceAndSubmit() {
     if (silenceTimer) { clearTimeout(silenceTimer); silenceTimer = null; }
-    if (rec && isListening) { try { rec.stop(); } catch (e) {} }
+    if (rec && isListening) {
+        try { rec.stop(); } catch (e) {}
+    }
     const txt = document.getElementById("voiceInput").value.trim();
-    if (txt && !submitted) { submitted = true; runQuery(txt); }
+    if (txt && !submitted) {
+        submitted = true;
+        runQuery(txt);
+    }
 }
 
 function toggleVoiceListen() {
-    if (!SpeechRec) {
-        alert("เบราว์เซอร์นี้ไม่รองรับไมค์ กรุณาพิมพ์คำถามในช่องข้างๆ หรือใช้ปุ่ม Dictation ของเครื่องครับ");
-        document.getElementById("voiceInput").focus();
+    const input = document.getElementById("voiceInput");
+
+    // On iOS third-party browsers (Chrome/LINE on iPhone), Apple WKWebView breaks webkitSpeechRecognition
+    // and causes the mic permission popup to bounce repeatedly.
+    if (isIOSThirdParty) {
+        showVoiceNotice("💡 บน iPhone (Chrome) ระบบ iOS จำกัดปุ่มไมค์ในหน้าเว็บ — แนะนำเปิดผ่าน Safari หรือแตะปุ่ม 🎤 บนคีย์บอร์ด iPhone ด้านล่างเพื่อพูดแล้วกด \"ถาม\" ครับ");
+        input.focus();
         return;
     }
-    if (isListening) { stopVoiceAndSubmit(); return; }
+
+    if (!SpeechRec) {
+        showVoiceNotice("💡 เบราว์เซอร์นี้ไม่รองรับไมค์ในหน้าเว็บ กรุณาใช้ปุ่ม 🎤 บนคีย์บอร์ดหรือพิมพ์คำถามแล้วกด \"ถาม\" ครับ");
+        input.focus();
+        return;
+    }
+
+    if (isListening) {
+        stopVoiceAndSubmit();
+        return;
+    }
+
+    // Abort any stale recognizer instance first
+    if (rec) {
+        try { rec.abort(); } catch (e) {}
+        rec = null;
+    }
 
     submitted = false;
-    document.getElementById("voiceInput").value = "";
+    input.value = "";
     rec = new SpeechRec();
     rec.lang = "th-TH";
     rec.interimResults = true;
-    rec.continuous = true;
+    rec.maxAlternatives = 1;
+    // IMPORTANT: iOS Safari WebKit breaks when continuous = true
+    rec.continuous = !isIOS;
 
     const btn = document.getElementById("btnMic");
     rec.onstart = () => {
         isListening = true;
         btn.classList.add("listening");
-        btn.textContent = "⏹️ กำลังฟัง... (กดเพื่อถามเลย)";
+        btn.textContent = isIOS ? "🔴 กำลังฟัง... พูดได้เลย" : "⏹️ กำลังฟัง... (กดเพื่อถามเลย)";
         if (window.speechSynthesis) window.speechSynthesis.cancel();
     };
+
     rec.onresult = (ev) => {
         let txt = "";
-        for (let i = 0; i < ev.results.length; i++) txt += ev.results[i][0].transcript;
-        if (txt.trim()) {
-            document.getElementById("voiceInput").value = txt.trim();
-            if (silenceTimer) clearTimeout(silenceTimer);
-            silenceTimer = setTimeout(stopVoiceAndSubmit, 1300);
+        for (let i = 0; i < ev.results.length; i++) {
+            txt += ev.results[i][0].transcript;
+        }
+        const clean = txt.trim();
+        if (clean) {
+            input.value = clean;
+            if (!isIOS) {
+                if (silenceTimer) clearTimeout(silenceTimer);
+                silenceTimer = setTimeout(stopVoiceAndSubmit, 1300);
+            }
         }
     };
-    rec.onend = () => {
-        isListening = false;
-        btn.classList.remove("listening");
-        btn.textContent = "🎤 พูดถามกะ";
-        if (silenceTimer) { clearTimeout(silenceTimer); silenceTimer = null; }
-        const txt = document.getElementById("voiceInput").value.trim();
-        if (txt && !submitted) { submitted = true; runQuery(txt); }
+
+    rec.onerror = (ev) => {
+        const err = ev.error || "unknown";
+        resetMicButton();
+        if (err === "not-allowed" || err === "service-not-allowed") {
+            showVoiceNotice("⚠️ ไม่ได้รับสิทธิ์ไมโครโฟน — หากใช้ iPhone กรุณาเปิดผ่าน Safari หรือกดที่ช่องข้อความแล้วใช้ปุ่ม 🎤 บนคีย์บอร์ด iPhone แทนครับ");
+        } else if (err === "no-speech") {
+            showVoiceNotice("🔇 ไม่ได้ยินเสียงพูด กรุณากดปุ่มไมค์แล้วลองพูดใหม่อีกครั้งครับ");
+        } else if (err !== "aborted") {
+            showVoiceNotice("⚠️ ระบบรับเสียงขัดข้อง (" + err + ") กรุณาลองใหม่หรือใช้ไมค์บนคีย์บอร์ดครับ");
+        }
     };
-    rec.start();
+
+    rec.onend = () => {
+        resetMicButton();
+        const txt = input.value.trim();
+        if (txt && !submitted) {
+            submitted = true;
+            runQuery(txt);
+        }
+    };
+
+    try {
+        rec.start();
+    } catch (e) {
+        resetMicButton();
+        showVoiceNotice("⚠️ ไม่สามารถเริ่มรับเสียงได้ กรุณาลองใหม่อีกครั้งครับ");
+    }
 }
 
 // =========================================================
