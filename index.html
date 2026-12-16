@@ -1210,6 +1210,8 @@ function runQuery(overrideText) {
 // Universal Cross-Browser AI Voice (MediaRecorder -> Gemini AI)
 // Works on Chrome iPhone, Safari iPhone, Android, Mac, Windows, Firefox, Edge!
 // =========================================================
+// ใส่ URL เว็บแอปของ Google Apps Script ที่นี่ (ปลอดภัย 100% เพราะ API Key ซ่อนอยู่ใน Script Properties)
+const DEFAULT_APPS_SCRIPT_URL = "";
 const GEMINI_KEY_STORAGE = "patika_gemini_api_key";
 const GEMINI_MODEL = "gemini-3.5-flash-lite";
 
@@ -1220,15 +1222,21 @@ let isRecording = false;
 let recordSeconds = 0;
 let recordTimer = null;
 
-function getGeminiKey() {
-    return (localStorage.getItem(GEMINI_KEY_STORAGE) || "").trim();
+function getAiEndpointOrKey() {
+    const saved = (localStorage.getItem(GEMINI_KEY_STORAGE) || "").trim();
+    return saved || DEFAULT_APPS_SCRIPT_URL.trim();
+}
+
+function isAppsScriptUrl(val) {
+    return /^https:\/\/script\.google\.com\/macros\/s\//i.test(val || "");
 }
 
 function syncAiKeyUI() {
     const btn = document.getElementById("btnAiKey");
     if (!btn) return;
-    if (getGeminiKey()) {
-        btn.textContent = "🔑 AI: พร้อม";
+    const val = getAiEndpointOrKey();
+    if (val) {
+        btn.textContent = isAppsScriptUrl(val) ? "☁️ AI Proxy: พร้อม" : "🔑 AI: พร้อม";
         btn.style.color = "#047857";
         btn.style.borderColor = "#A7F3D0";
         btn.style.background = "#ECFDF5";
@@ -1241,19 +1249,17 @@ function syncAiKeyUI() {
 }
 
 function configureAiKey() {
-    const cur = getGeminiKey();
-    const msg = cur
-        ? "วาง Gemini API Key ใหม่ (หรือปล่อยว่างแล้วกด OK เพื่อลบ Key ออกจากเครื่องนี้):"
-        : "วาง Gemini API Key เพื่อเปิดใช้ระบบรับเสียง AI บนทุกเบราว์เซอร์ (เก็บไว้เฉพาะในเครื่องนี้เท่านั้น ไม่ถูกส่งขึ้น GitHub):";
-    const val = prompt(msg, cur);
+    const cur = (localStorage.getItem(GEMINI_KEY_STORAGE) || "").trim();
+    const msg = "วางลิงก์ Google Apps Script Web App (https://script.google.com/macros/s/.../exec)\nหรือ Gemini API Key (เก็บไว้เฉพาะในเครื่องนี้):";
+    const val = prompt(msg, cur || DEFAULT_APPS_SCRIPT_URL);
     if (val === null) return;
     const trimmed = val.trim();
     if (trimmed) {
         localStorage.setItem(GEMINI_KEY_STORAGE, trimmed);
-        showToast("บันทึก Gemini API Key แล้ว ✅");
+        showToast(isAppsScriptUrl(trimmed) ? "เชื่อม Google Apps Script Proxy แล้ว ✅" : "บันทึก Gemini API Key แล้ว ✅");
     } else {
         localStorage.removeItem(GEMINI_KEY_STORAGE);
-        showToast("ลบ Gemini API Key ออกจากเครื่องนี้แล้ว");
+        showToast("ล้างค่า AI ในเครื่องนี้แล้ว");
     }
     syncAiKeyUI();
 }
@@ -1377,7 +1383,7 @@ function applyStructuredResult(parsed) {
 }
 
 async function sendAudioToGemini(blob, mimeType) {
-    const apiKey = getGeminiKey();
+    const target = getAiEndpointOrKey();
     const btn = document.getElementById("btnMic");
     btn.disabled = true;
     btn.textContent = "⏳ AI กำลังวิเคราะห์...";
@@ -1386,8 +1392,30 @@ async function sendAudioToGemini(blob, mimeType) {
     try {
         const base64Data = await blobToBase64(blob);
         const cleanMime = (mimeType || "audio/mp4").split(";")[0].trim();
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
+        if (isAppsScriptUrl(target)) {
+            // Secure Google Apps Script Proxy (text/plain avoids CORS preflight!)
+            const res = await fetch(target, {
+                method: "POST",
+                headers: { "Content-Type": "text/plain;charset=utf-8" },
+                redirect: "follow",
+                body: JSON.stringify({
+                    audioBase64: base64Data,
+                    mimeType: cleanMime,
+                    prompt: buildGeminiPrompt()
+                })
+            });
+            const json = await res.json();
+            if (!json.ok || json.error) {
+                showVoiceNotice("❌ Apps Script Proxy: " + (json.error || "Unknown error"));
+                return;
+            }
+            applyStructuredResult(json.result);
+            return;
+        }
+
+        // Direct Gemini API fallback (using device's own localStorage key)
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(target)}`;
         const res = await fetch(url, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -1420,7 +1448,7 @@ async function sendAudioToGemini(blob, mimeType) {
         applyStructuredResult(parsed);
     } catch (e) {
         console.error(e);
-        showVoiceNotice("❌ ไม่สามารถเชื่อมต่อ Gemini AI ได้ กรุณาตรวจสอบ API Key หรืออินเทอร์เน็ตครับ");
+        showVoiceNotice("❌ ไม่สามารถเชื่อมต่อ AI ได้ กรุณาตรวจสอบลิงก์ Proxy หรืออินเทอร์เน็ตครับ");
     } finally {
         btn.disabled = false;
         btn.textContent = "🎤 พูดถาม AI";
@@ -1443,10 +1471,9 @@ async function toggleVoiceListen() {
         return;
     }
 
-    // Ensure Gemini API Key is set in this device's localStorage
-    if (!getGeminiKey()) {
+    if (!getAiEndpointOrKey()) {
         configureAiKey();
-        if (!getGeminiKey()) return;
+        if (!getAiEndpointOrKey()) return;
     }
 
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === "undefined") {
